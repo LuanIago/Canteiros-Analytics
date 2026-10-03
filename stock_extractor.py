@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 from dotenv import load_dotenv
-from datetime import datetime
+from datetime import date
 from bs4 import BeautifulSoup
 import sqlite3
 
@@ -15,6 +15,7 @@ load_dotenv()
 URL = os.getenv("URL", "")
 USER = os.getenv("POSTO_USER", "")
 PASSWORD = os.getenv("POSTO_PASSWORD", "")
+CURRENT_DATE = date.today().strftime("%Y-%m-%d")
 
 
 def is_report(response):
@@ -63,8 +64,6 @@ def get_report_html() -> str:
         context = browse.new_context()
         page = context.new_page()
 
-        current_date = datetime.now().strftime("%d%m%Y")
-
         page.goto(URL)
 
         # Populating using protected variables and static selectors identified on the login screen
@@ -92,7 +91,7 @@ def get_report_html() -> str:
         # Find the date field and fill it in with the current date to receive the current stock
         date_label = page.locator("label.required", has_text="Data do Estoque")
         date_field = date_label.locator("xpath=../following-sibling::div[1]")
-        date_field.locator("input").fill(current_date)
+        date_field.locator("input").fill(CURRENT_DATE)
 
         # Select the option to show all products in stock
         page.get_by_role("group", name="Produtos com Estoque").get_by_role(
