@@ -17,6 +17,9 @@ USER = os.getenv("POSTO_USER", "")
 PASSWORD = os.getenv("POSTO_PASSWORD", "")
 CURRENT_DATE = date.today().strftime("%Y-%m-%d")
 
+connection = sqlite3.connect("data/stock_products.db")
+cursor = connection.cursor()
+
 
 def is_report(response):
     """Checks whether the response is the stock report.
@@ -110,6 +113,47 @@ def get_report_html() -> str:
         return html_content
 
 
+# ---------------------------------------------------------------------
+# FUNÇÃO DE UPSERT PARA O HISTÓRICO (Lida com múltiplas atualizações no dia)
+# ---------------------------------------------------------------------
+def update_diary_history(produto_id, quantity):
+    """
+    Check if there is already a history record for this product as of today.
+    If existing: UPDATE. (updates the quantity).
+    If it doesn't exist: INSERT (creates the day record).
+    """
+    cursor.execute(
+        """
+        SELECT id FROM historico_estoque 
+        WHERE produto_id = ? AND data_extracao = ?
+        """,
+        (produto_id, CURRENT_DATE),
+    )
+
+    existing_record = cursor.fetchone()
+
+    if existing_record:
+        # It already exists today! Only make the UPDATE of the quantity to avoid duplicating data
+        cursor.execute(
+            """
+            UPDATE historico_estoque 
+            SET quantidade_atual = ? 
+            WHERE id = ?
+        """,
+            (quantity, existing_record[0]),
+        )
+
+    else:
+        # First record of the day! Do the INSERT
+        cursor.execute(
+            """
+            INSERT INTO historico_estoque (produto_id, data_extracao, quantidade_atual)
+            VALUES (?, ?, ?)
+        """,
+            (produto_id, CURRENT_DATE, quantity),
+        )
+
+
 def main():
 
     try:
@@ -179,10 +223,6 @@ def main():
                     }
                 )
 
-        # Transfers collected data to the 'stock_products.db' database
-        connection = sqlite3.connect("data/stock_products.db")
-        cursor = connection.cursor()
-
         # temporary
         cursor.execute("DROP TABLE IF EXISTS produtos;")
         cursor.execute("DROP TABLE IF EXISTS historico_estoque;")
@@ -215,6 +255,92 @@ def main():
         CREATE INDEX IF NOT EXISTS idx_historico_data_prod
         ON historico_estoque (data_extracao, produto_id);
         """)
+
+        # Temporary code to simulate existing data in the database
+        cursor.executemany(
+            """
+            INSERT INTO produtos (codigo_sistema, nome, categoria)
+            VALUES (:codigo, :nome, :categoria);
+            """,
+            products_updated,
+        )
+        #
+
+        # Look for products already existing in the bank that are NOT non-existent
+        cursor.execute(
+            "SELECT id, codigo_sistema, nome FROM produtos WHERE situacao != 'INEXISTENTE';"
+        )
+        latest_products = cursor.fetchall()
+
+        # Convert the tuple that came from the bank into a quick code search dictionary.
+        # It looks like this: {'208': {'id': 1, 'nome': 'Aditivo azul'}, '540': {'id': 2, ...}}
+        database_products = {
+            linha[1]: {"id": linha[0], "nome": linha[2]} for linha in latest_products
+        }
+
+        # ---------------------------------------------------------------------
+        # O CÉREBRO DA OPERAÇÃO: Validação Dupla (Iterando sobre o HTML)
+        # ---------------------------------------------------------------------
+        # Assumindo que 'produtos_atualizados' é a sua lista extraída do HTML
+        for prod in products_updated:
+            cod = prod["codigo"]
+            nome_html = prod["nome"]
+            cat = prod["categoria"]
+            pv = prod["preco_venda"]
+            pc = prod["preco_compra"]
+            qtd = prod["qt_estoque"]
+
+            # VERIFICAÇÃO 1: O código já existe na tabela de produtos?
+            if cod in database_products:
+                prod_antigo = database_products[cod]
+
+                # VERIFICAÇÃO 2: O nome do produto é o mesmo?
+                if prod_antigo["nome"] == nome_html:
+                    # ---> CASO A: Tudo igual (Produto já conhecido)
+                    produto_id_final = prod_antigo["id"]
+
+                else:
+                    # ---> CASO B: Código igual, mas Nome diferente (Reaproveitamento)
+                    # 1. Muda o status do antigo para 'Inexistente'
+                    cursor.execute(
+                        """
+                        UPDATE produtos SET situacao = 'Inexistente' WHERE id = ?
+                        """,
+                        (prod_antigo["id"],),
+                    )
+
+                    # 2. Adiciona o novo produto como 'Ativo'
+                    cursor.execute(
+                        """
+                        INSERT INTO produtos (codigo_sistema, nome, categoria, preco_venda, preco_compra, situacao)
+                        VALUES (?, ?, ?, ?, ?, 'Ativo')
+                        """,
+                        (cod, nome_html, cat, pv, pc),
+                    )
+
+                    # 3. Pega o ID que acabou de ser gerado para esse produto novo
+                    produto_id_final = cursor.lastrowid
+
+            else:
+                # ---> CASO C: O código não existe (Produto Novo Inédito)
+                cursor.execute(
+                    """
+                    INSERT INTO produtos (codigo_sistema, nome, categoria, preco_venda, preco_compra, situacao)
+                    VALUES (?, ?, ?, ?, ?, 'Ativo')
+                    """,
+                    (cod, nome_html, cat, pv, pc),
+                )
+
+                # Pega o ID recém-gerado
+                produto_id_final = cursor.lastrowid
+
+            # ---------------------------------------------------------------------
+            # INDEPENDENTE DO CASO (A, B ou C), SALVA O ESTOQUE NO HISTÓRICO
+            # ---------------------------------------------------------------------
+            update_diary_history(produto_id_final, qtd)
+
+        connection.commit()
+        connection.close()
 
     except Exception as e:
         print(f"\n[ERROR] Execution failed: {e}")
